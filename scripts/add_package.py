@@ -4,17 +4,22 @@
 Usage: python3 scripts/add_package.py <image_path> [--id ID]
 """
 import sys
+import os
 import json
 import re
 import shutil
 import base64
 import argparse
+import urllib.request
 from pathlib import Path
 from datetime import datetime
 
-BASE_DIR = Path(__file__).parent.parent
-CARRY_DIR = BASE_DIR / "carry"
-DB_PATH = Path(__file__).parent / "packages.json"
+BASE_DIR     = Path(__file__).parent.parent
+CARRY_DIR    = BASE_DIR / "carry"
+DB_PATH      = Path(__file__).parent / "packages.json"
+
+OLLAMA_URL   = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "")
 
 
 def load_db():
@@ -34,49 +39,72 @@ def image_to_base64(path: Path) -> tuple[str, str]:
     return base64.standard_b64encode(path.read_bytes()).decode(), mime
 
 
-def extract_label_info(image_path: Path) -> dict:
-    import anthropic
-    client = anthropic.Anthropic()
+LABEL_PROMPT = (
+    "อ่านข้อมูลจากฉลากพัสดุในภาพ แล้วตอบเป็น JSON เท่านั้น:\n"
+    "{\n"
+    '  "tracking_number": "หมายเลขพัสดุ",\n'
+    '  "carrier": "ชื่อบริษัทขนส่ง เช่น Flash Express, Kerry, J&T, ไปรษณีย์ไทย",\n'
+    '  "recipient_name": "ชื่อผู้รับ (ปิดบังตัวเลขโทรศัพท์)",\n'
+    '  "room": "ห้องหรือรหัสปลายทาง เช่น C13",\n'
+    '  "color": "สีหลักของบรรจุภัณฑ์",\n'
+    '  "description": "คำอธิบายสั้น เช่น ถุงสีชมพูลายหัวใจ"\n'
+    "}"
+)
 
-    data, mime = image_to_base64(image_path)
+_EMPTY = {"tracking_number": "unknown", "carrier": "unknown",
+          "recipient_name": "", "room": "", "color": "", "description": ""}
 
-    resp = client.messages.create(
-        model="claude-opus-4-7",
-        max_tokens=512,
-        messages=[{
-            "role": "user",
-            "content": [
-                {
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": mime, "data": data},
-                },
-                {
-                    "type": "text",
-                    "text": (
-                        "อ่านข้อมูลจากฉลากพัสดุในภาพ แล้วตอบเป็น JSON เท่านั้น:\n"
-                        "{\n"
-                        '  "tracking_number": "หมายเลขพัสดุ",\n'
-                        '  "carrier": "ชื่อบริษัทขนส่ง เช่น Flash Express, Kerry, J&T, ไปรษณีย์ไทย",\n'
-                        '  "recipient_name": "ชื่อผู้รับ (ปิดบังตัวเลขโทรศัพท์)",\n'
-                        '  "room": "ห้องหรือรหัสปลายทาง เช่น C13",\n'
-                        '  "color": "สีหลักของบรรจุภัณฑ์",\n'
-                        '  "description": "คำอธิบายสั้น เช่น ถุงสีชมพูลายหัวใจ"\n'
-                        "}"
-                    ),
-                },
-            ],
-        }],
-    )
 
-    text = resp.content[0].text.strip()
+def _parse_json(text: str) -> dict:
     m = re.search(r"\{.*\}", text, re.DOTALL)
     if m:
         try:
             return json.loads(m.group())
         except json.JSONDecodeError:
             pass
-    return {"tracking_number": "unknown", "carrier": "unknown",
-            "recipient_name": "", "room": "", "color": "", "description": ""}
+    return _EMPTY.copy()
+
+
+def extract_label_info_ollama(image_path: Path) -> dict:
+    data, _ = image_to_base64(image_path)
+    payload = json.dumps({
+        "model": OLLAMA_MODEL,
+        "prompt": LABEL_PROMPT,
+        "images": [data],
+        "stream": False,
+    }).encode()
+    req = urllib.request.Request(
+        f"{OLLAMA_URL}/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        text = json.loads(resp.read())["response"].strip()
+    return _parse_json(text)
+
+
+def extract_label_info_api(image_path: Path) -> dict:
+    import anthropic
+    client = anthropic.Anthropic()
+    data, mime = image_to_base64(image_path)
+    resp = client.messages.create(
+        model="claude-opus-4-7",
+        max_tokens=512,
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}},
+                {"type": "text",  "text": LABEL_PROMPT},
+            ],
+        }],
+    )
+    return _parse_json(resp.content[0].text.strip())
+
+
+def extract_label_info(image_path: Path) -> dict:
+    if OLLAMA_MODEL:
+        return extract_label_info_ollama(image_path)
+    return extract_label_info_api(image_path)
 
 
 def add_package(image_path: str, pkg_id: int | None = None):
@@ -85,7 +113,8 @@ def add_package(image_path: str, pkg_id: int | None = None):
         print(f"ไม่พบไฟล์: {src}")
         sys.exit(1)
 
-    print("กำลังอ่านข้อมูลจากฉลากพัสดุ...")
+    mode = f"Ollama ({OLLAMA_MODEL})" if OLLAMA_MODEL else "Claude API"
+    print(f"กำลังอ่านข้อมูลจากฉลากพัสดุ... [{mode}]")
     info = extract_label_info(src)
 
     db = load_db()

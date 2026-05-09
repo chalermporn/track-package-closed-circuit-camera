@@ -4,29 +4,75 @@
 
 ---
 
+## โหมด AI ที่รองรับ
+
+| โหมด | ต้องการ | ความเร็ว |
+|------|---------|---------|
+| **Ollama (offline)** | Ollama + model เช่น `gemma4` | ปานกลาง (local GPU/CPU) |
+| **Claude API** | `ANTHROPIC_API_KEY` | เร็ว |
+| **Claude CLI** | Claude Code subscription | ปานกลาง |
+
+ระบบเลือก mode อัตโนมัติตาม priority: **Ollama → Claude API → Claude CLI**
+
+---
+
 ## สิ่งที่ต้องมีก่อนใช้งาน
 
 | รายการ | วิธีตรวจสอบ |
 |--------|-------------|
 | Python 3.12+ | `python3 --version` |
 | ffmpeg | `ffmpeg -version` |
-| Claude Code (subscription) | `claude --version` |
-
-ถ้ายังไม่มี Claude Code → ดาวน์โหลดได้ที่ **https://claude.ai/code** แล้ว login ด้วย account ที่มี subscription
+| Ollama **หรือ** Claude Code | ดูด้านล่าง |
 
 ---
 
 ## ติดตั้งครั้งแรก
 
 ```bash
-# 1. สร้าง virtual environment
-python3 -m venv .venv
-
-# 2. ติดตั้ง library
-.venv/bin/pip install anthropic
+bash setup.sh
 ```
 
-ทำแค่ครั้งเดียว ครั้งต่อไปไม่ต้องทำซ้ำ
+script จะติดตั้งทุกอย่างให้อัตโนมัติ: Python venv, anthropic, ffmpeg, Ollama และ pull model `gemma4`
+
+**ตัวเลือกเพิ่มเติม:**
+
+```bash
+bash setup.sh --ollama-model qwen3     # เลือก model อื่น
+bash setup.sh --skip-ollama            # ใช้ Claude แทน ไม่ติดตั้ง Ollama
+bash setup.sh --skip-model             # ติดตั้ง Ollama แต่ไม่ pull model
+```
+
+> รันซ้ำได้ปลอดภัย — ขั้นตอนที่เสร็จแล้วจะข้ามไปโดยอัตโนมัติ
+
+---
+
+## ตั้งค่า AI (เลือก 1 วิธี)
+
+### วิธี A — Ollama (offline ไม่ต้องมี internet) — แนะนำ
+
+`setup.sh` จัดการให้ครบแล้ว จากนั้นโหลด environment ด้วย:
+
+```bash
+source env.sh
+```
+
+`env.sh` ที่ได้จาก setup มีค่าดังนี้ (แก้ได้ตามต้องการ):
+
+```bash
+export OLLAMA_MODEL="gemma4"
+export OLLAMA_URL="http://localhost:11434"
+# export ANTHROPIC_API_KEY="sk-ant-..."   # เปิดถ้าใช้ Claude API
+```
+
+### วิธี B — Claude API
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+```
+
+### วิธี C — Claude Code (subscription)
+
+ดาวน์โหลด Claude Code ที่ **https://claude.ai/code** แล้ว login ด้วย account ที่มี subscription
 
 ---
 
@@ -42,8 +88,8 @@ python3 -m venv .venv
 
 Script จะอ่านข้อมูลจากฉลากอัตโนมัติ (หมายเลข, ขนส่ง, ห้อง, สี) และบันทึก ID ให้
 
-> **หมายเหตุ:** `add_package.py` ต้องใช้ ANTHROPIC_API_KEY  
-> ถ้าไม่มี ให้บันทึก ID และข้อมูลเองลงใน `scripts/packages.json` ตามรูปแบบที่มีอยู่
+> **หมายเหตุ:** ถ้าใช้ Ollama mode ให้ตั้ง `OLLAMA_MODEL` ก่อนรัน  
+> ถ้าไม่มีทั้ง Ollama และ API key ให้บันทึกข้อมูลเองลงใน `scripts/packages.json` ตามรูปแบบที่มีอยู่
 
 ---
 
@@ -55,7 +101,7 @@ Script จะอ่านข้อมูลจากฉลากอัตโน�
 
 ---
 
-### 3. ตามหาพัสดุ (ใช้ subscription — ไม่ต้องใช้ API key)
+### 3. ตามหาพัสดุ
 
 **ค้นหาด้วย ID:**
 ```bash
@@ -98,7 +144,7 @@ Script จะอ่านข้อมูลจากฉลากอัตโน�
 | `--from HH` | เริ่มค้นหาจากชั่วโมงที่ | `--from 14` |
 | `--to HH` | ค้นหาถึงชั่วโมงที่ | `--to 16` |
 | `--sample N` | ตรวจทุก N frames (เร็วขึ้น) | `--sample 3` |
-| `--frames-dir` | โฟลเดอร์ frames เอง | `--frames-dir frames/custom` |
+| `--frames-dir` | ระบุโฟลเดอร์ frames เอง | `--frames-dir frames/custom` |
 
 ตัวอย่างการจำกัดช่วงเวลา (ลดเวลารอ):
 ```bash
@@ -128,9 +174,13 @@ python3 scripts/extract_frames.py raw-vedio/NVR_ch2_main_20260414140000_20260414
 
 ---
 
-## Workflow ตัวอย่าง — พัสดุหาย
+## Workflow ตัวอย่าง — พัสดุหาย (Ollama mode)
 
 ```bash
+# 0. ติดตั้งและโหลด environment (ทำครั้งเดียว)
+bash setup.sh
+source env.sh
+
 # 1. ถ่ายรูปฉลากพัสดุที่หาย แล้วเพิ่มเข้าระบบ
 .venv/bin/python scripts/add_package.py ~/Desktop/parcel_photo.jpg
 # → ได้ ID เช่น 1001873
@@ -153,6 +203,8 @@ open "raw-vedio/NVR_ch2_main_20260415140000_20260415150000.mp4"
 ## โครงสร้างไฟล์
 
 ```
+├── setup.sh                  ← ติดตั้ง environment ครั้งแรก
+├── env.sh                    ← โหลด environment variables (source env.sh)
 ├── track_package.py          ← script หลัก (รันเพื่อตามหาพัสดุ)
 ├── scripts/
 │   ├── add_package.py        ← เพิ่มพัสดุใหม่เข้าระบบ
@@ -165,9 +217,20 @@ open "raw-vedio/NVR_ch2_main_20260415140000_20260415150000.mp4"
 
 ---
 
+## Environment Variables
+
+| Variable | Default | ความหมาย |
+|----------|---------|---------|
+| `OLLAMA_MODEL` | (ไม่มี) | ชื่อ model เช่น `gemma4` — เปิดใช้ Ollama mode |
+| `OLLAMA_URL` | `http://localhost:11434` | URL ของ Ollama server |
+| `ANTHROPIC_API_KEY` | (ไม่มี) | ใช้ Claude API แทน CLI |
+| `CLAUDE_PATH` | `claude` | path ของ Claude CLI binary |
+
+---
+
 ## หมายเหตุ
 
-- `track_package.py` ใช้ Claude subscription ผ่าน `claude` CLI — **ไม่ต้องใช้ API key**
-- ตรวจ 15 frames ต่อ 1 ครั้ง — ช่วง 8 ชั่วโมง (540 frames) ใช้เวลาประมาณ 5–10 นาที
-- ถ้ามี `ANTHROPIC_API_KEY` จะเปลี่ยนไปใช้ API โดยอัตโนมัติ (เร็วกว่า)
+- Ollama mode ตรวจ 5 frames ต่อ 1 ครั้ง ไม่ต้องมี internet เลย
+- Claude CLI mode ตรวจ 15 frames ต่อ 1 ครั้ง ผ่าน subscription
+- Claude API mode ตรวจทีละ frame พร้อม prompt caching บนภาพอ้างอิง
 - ผลการค้นหาบันทึกลง `scripts/packages.json` อัตโนมัติ ดูได้ด้วย `--list`

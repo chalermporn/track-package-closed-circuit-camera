@@ -21,6 +21,7 @@ import re
 import base64
 import argparse
 import subprocess
+import urllib.request
 from pathlib import Path
 from datetime import datetime
 
@@ -30,8 +31,12 @@ FRAMES_DIR = BASE_DIR / "frames" / "scan"
 RAW_DIR   = BASE_DIR / "raw-vedio"
 DB_PATH   = BASE_DIR / "scripts" / "packages.json"
 
-CLAUDE_CLI = os.environ.get("CLAUDE_PATH", "claude")
-BATCH_SIZE = 15   # frames ต่อ 1 claude call
+CLAUDE_CLI   = os.environ.get("CLAUDE_PATH", "claude")
+BATCH_SIZE   = 15   # frames ต่อ 1 claude call
+
+OLLAMA_URL   = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "")
+OLLAMA_BATCH = 5    # frames ต่อ 1 ollama call (น้อยกว่า claude เพราะ inference local)
 
 
 # ─────────────────────────────────────────────────────────
@@ -92,6 +97,70 @@ def list_packages():
     for p in db["packages"]:
         found = f"  ✓ พบ {len(p.get('found_in_frames',[]))} frames" if p.get("found_in_frames") else ""
         print(f"{p['id']:<10} {p['tracking_number']:<22} {p['carrier']:<16} {p.get('room',''):<6} {p.get('description','')}{found}")
+
+
+# ─────────────────────────────────────────────────────────
+# Ollama — offline mode (ไม่ต้อง internet หรือ API key)
+# ─────────────────────────────────────────────────────────
+
+def _ollama_generate(prompt: str, images: list[str], timeout: int = 120) -> str:
+    payload = json.dumps({
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "images": images,
+        "stream": False,
+    }).encode()
+    req = urllib.request.Request(
+        f"{OLLAMA_URL}/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())["response"]
+
+
+def check_batch_ollama(ref_paths: list[Path], frames: list[Path], pkg_info: dict) -> list[dict]:
+    """ส่ง frames + ref images เป็น batch ให้ Ollama วิเคราะห์"""
+    color   = pkg_info.get("color", "")
+    desc    = pkg_info.get("description", "")
+    carrier = pkg_info.get("carrier", "")
+
+    ref_b64   = [img_b64(p)[0] for p in ref_paths]
+    frame_b64 = [img_b64(f)[0] for f in frames]
+    n_ref     = len(ref_b64)
+
+    template = "\n".join(
+        f'FRAME_{i+1}: {{"visible":true/false,"handled":true/false,"confidence":"high/medium/low","event":"วางอยู่|กำลังหยิบ|ถือออกไป|ไม่พบ","person":null,"location":null}}'
+        for i in range(len(frames))
+    )
+    prompt = (
+        f"ภาพที่ 1-{n_ref} คือภาพอ้างอิงพัสดุที่ต้องตามหา\n"
+        f"ลักษณะพัสดุ: {color} {desc} {carrier}\n\n"
+        f"ภาพที่ {n_ref+1}-{n_ref+len(frames)} คือ NVR security camera frames (FRAME_1 ถึง FRAME_{len(frames)})\n"
+        f"ตรวจสอบแต่ละ frame ว่าพัสดุอ้างอิงปรากฏหรือไม่\n\n"
+        f"ตอบ JSON เท่านั้น (ไม่ต้องอธิบายเพิ่ม):\n{template}"
+    )
+
+    try:
+        raw = _ollama_generate(prompt, ref_b64 + frame_b64, timeout=60 + len(frames) * 20)
+    except Exception as e:
+        return [{"visible": False, "handled": False, "confidence": "low",
+                 "event": "error", "person": None, "location": None, "_error": str(e)}
+                for _ in frames]
+
+    results = []
+    for i in range(len(frames)):
+        m = re.search(rf'FRAME_{i+1}\s*:\s*(\{{.*?\}})', raw, re.DOTALL)
+        if m:
+            try:
+                results.append(json.loads(m.group(1)))
+                continue
+            except json.JSONDecodeError:
+                pass
+        results.append({"visible": False, "handled": False,
+                         "confidence": "low", "event": "ไม่พบ",
+                         "person": None, "location": None})
+    return results
 
 
 # ─────────────────────────────────────────────────────────
@@ -212,8 +281,13 @@ def track(pkg_info: dict, ref_paths: list[Path], frames_dir: Path,
         print("ไม่พบ frames ในช่วงเวลาที่ระบุ")
         return
 
-    use_api = bool(os.environ.get("ANTHROPIC_API_KEY"))
-    mode_label = "API key" if use_api else "subscription (claude CLI)"
+    use_ollama = bool(OLLAMA_MODEL)
+    use_api    = not use_ollama and bool(os.environ.get("ANTHROPIC_API_KEY"))
+    mode_label = (
+        f"Ollama offline ({OLLAMA_MODEL})" if use_ollama
+        else "API key" if use_api
+        else "subscription (claude CLI)"
+    )
 
     label = f"ID {pkg_info.get('id','?')} — {pkg_info.get('tracking_number','?')} ({pkg_info.get('carrier','?')})"
     desc  = f"{pkg_info.get('color','')} {pkg_info.get('description','')}".strip()
@@ -238,7 +312,25 @@ def track(pkg_info: dict, ref_paths: list[Path], frames_dir: Path,
     results: list[tuple[Path, dict]] = []
     total = len(frames)
 
-    if use_api:
+    if use_ollama:
+        # ─── Ollama mode: batch OLLAMA_BATCH frames ต่อ 1 call ───
+        batches = [frames[i:i+OLLAMA_BATCH] for i in range(0, len(frames), OLLAMA_BATCH)]
+        done = 0
+        for batch in batches:
+            bar = "█"*int(30*done/total) + "░"*(30-int(30*done/total))
+            sys.stdout.write(f"\r [{bar}] {done}/{total}  กำลังตรวจ {len(batch)} frames ({OLLAMA_MODEL})...")
+            sys.stdout.flush()
+            batch_results = check_batch_ollama(ref_paths, batch, pkg_info)
+            for fp, r in zip(batch, batch_results):
+                if r.get("visible") or r.get("handled"):
+                    results.append((fp, r))
+                    ts    = frame_ts(fp.name)
+                    event = r.get("event", "")
+                    conf  = r.get("confidence", "")
+                    sys.stdout.write(f"\r ✓ {ts_human(ts)}  {event} [{conf}]\n")
+                    sys.stdout.flush()
+            done += len(batch)
+    elif use_api:
         # ─── API mode: ตรวจทีละ frame ───
         for i, fp in enumerate(frames, 1):
             ts  = frame_ts(fp.name)
@@ -388,13 +480,26 @@ def main():
 
     db = load_db()
 
-    # ตรวจ claude CLI
-    use_api = bool(os.environ.get("ANTHROPIC_API_KEY"))
-    if not use_api:
+    # ตรวจสอบ mode ที่จะใช้
+    use_ollama = bool(OLLAMA_MODEL)
+    use_api    = not use_ollama and bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+    if use_ollama:
+        try:
+            urllib.request.urlopen(f"{OLLAMA_URL}/api/tags", timeout=5)
+        except Exception:
+            print(f"ไม่สามารถเชื่อมต่อ Ollama ที่ {OLLAMA_URL}")
+            print("รันก่อน: ollama serve")
+            print(f"และ pull model: ollama pull {OLLAMA_MODEL}")
+            sys.exit(1)
+    elif not use_api:
         r = subprocess.run([CLAUDE_CLI, "--version"], capture_output=True, text=True)
         if r.returncode != 0:
-            print("ไม่พบ claude CLI และไม่มี ANTHROPIC_API_KEY")
-            print("ติดตั้ง Claude Code: https://claude.ai/code")
+            print("ไม่พบ claude CLI และไม่มี ANTHROPIC_API_KEY หรือ OLLAMA_MODEL")
+            print("ตัวเลือก:")
+            print("  1) ติดตั้ง Claude Code: https://claude.ai/code")
+            print("  2) ตั้ง ANTHROPIC_API_KEY=...")
+            print("  3) ตั้ง OLLAMA_MODEL=gemma4 (offline)")
             sys.exit(1)
 
     frames_dir = Path(args.frames_dir)
