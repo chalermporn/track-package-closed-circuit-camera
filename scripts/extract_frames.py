@@ -9,11 +9,18 @@ Usage:
 Options:
   --fps N        จำนวน frames ต่อนาที (default: 1 = 1 frame ทุก 60 วิ)
   --out DIR      โฟลเดอร์ output (default: frames/scan)
+  --workers N    จำนวน parallel processes (default: 80% ของ CPU cores)
 """
 import sys
 import subprocess
 import argparse
+import os
 from pathlib import Path
+from concurrent.futures import ProcessPoolExecutor, as_completed
+
+def default_workers() -> int:
+    """80% ของ CPU cores, อย่างน้อย 1"""
+    return max(1, int((os.cpu_count() or 1) * 0.8))
 
 BASE_DIR = Path(__file__).parent.parent
 RAW_DIR = BASE_DIR / "raw-vedio"
@@ -72,6 +79,7 @@ if __name__ == "__main__":
     group.add_argument("--date", help="เฉพาะวันที่ เช่น 20260414")
     parser.add_argument("--fps", type=float, default=1.0, help="frames ต่อนาที (default: 1)")
     parser.add_argument("--out", default=str(FRAMES_DIR), help="โฟลเดอร์ output")
+    parser.add_argument("--workers", type=int, default=None, help="จำนวน parallel processes (default: 80%% ของ CPU cores)")
     args = parser.parse_args()
 
     out_dir = Path(args.out)
@@ -92,11 +100,20 @@ if __name__ == "__main__":
         print("ไม่พบ video files")
         sys.exit(1)
 
-    total = 0
-    for v in videos:
-        if not v.exists():
-            print(f"ไม่พบไฟล์: {v}")
-            continue
-        total += extract_frames(v, out_dir, fps_per_min=args.fps)
+    videos = [v for v in videos if v.exists() or (print(f"ไม่พบไฟล์: {v}") or False)]
+
+    if len(videos) == 1:
+        total = extract_frames(videos[0], out_dir, fps_per_min=args.fps)
+    else:
+        workers = min(args.workers or default_workers(), len(videos))
+        print(f"รัน {workers} processes พร้อมกัน (จาก {os.cpu_count()} cores)...")
+        total = 0
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(extract_frames, v, out_dir, args.fps): v for v in videos}
+            for fut in as_completed(futures):
+                try:
+                    total += fut.result()
+                except Exception as e:
+                    print(f"  ✗ {futures[fut].name}: {e}")
 
     print(f"\nสรุป: แยกได้ {total} frames ทั้งหมด")
