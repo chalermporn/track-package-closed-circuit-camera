@@ -33,3 +33,5 @@ raw-vedio/
 # Thumbnails
 Thumbs.db
 ehthumbs.db
+
+.venv/
